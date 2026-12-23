@@ -1,0 +1,369 @@
+openapi: 3.0.3
+info:
+  title: FireAware API
+  version: 1.0.0
+  description: |
+    Contrato unico entre la app movil y las Lambdas (Function URL). Cada servicio tiene su propia URL base
+    (ver `servers` por ruta y las salidas del stack: AuthFunctionUrl, UserFunctionUrl, WindFunctionUrl,
+    WeatherFunctionUrl). Los tipos de `frontend/src/types/api.ts` y las validaciones de `backend/` deben
+    coincidir con este archivo; `backend/tests/test_contract.py` lo comprueba.
+
+    Convenciones:
+    - Todos los timestamps son **segundos Unix (UTC)**. Nunca milisegundos.
+    - Servidores: la App usa seis valores de entorno `AUTH_FUNCTION_URL`, `USERS_FUNCTION_URL`,
+      `WIND_FUNCTION_URL`, `WEATHER_FUNCTION_URL`, `FIRMS_CLOUDFRONT_URL` y `MAP_STYLE_URL`.
+      Las cuatro rutas de Lambdas usan su propia URL de Function URL; los datos FIRMS y el estilo
+      de mapa se sirven por sus URLs respectivas. Ningun secreto se incluye en estas variables.
+    - Direccion del viento (`direction`) en grados 0-360 en sentido horario desde el norte VERDADERO, con la convencion
+      meteorologica: es la direccion DE DONDE SOPLA el viento (90 = viento del este). Es la misma convencion de `wind.deg`
+      de OpenWeatherMap (`apiData`). El dispositivo corrige la declinacion magnetica antes de enviar. El valor 360 se
+      acepta por compatibilidad (equivale a 0); la App no lo envia.
+    - Velocidad en km/h.
+    - Todas las rutas salvo `POST /login` exigen `Authorization: Bearer <jwt>`. El token dura 24 h y vale para todos los servicios.
+    - Limite: 100 peticiones por minuto por usuario, sumando todos los servicios (429 con Retry-After). /login tiene su propio limite por usuario e IP.
+      /login admite 5 intentos fallidos por usuario normalizado y 20 por IP en una ventana fija de 15 minutos,
+      con bloqueo de 15 minutos.
+    - Errores: siempre `{error, message, field?}` (ver esquema Error). `error` es un codigo corto y estable, `message` siempre
+      esta presente y `field` solo en errores de validacion. El 429 agrega `retry_after` (segundos) y el header `Retry-After`.
+    - Si el limitador de intentos de `/login` no puede operar, `/login` responde 503 y no autentica (fail-closed).
+security:
+  - bearerAuth: []
+paths:
+  /login:
+    servers: [{url: "{AuthFunctionUrl}"}]
+    post:
+      summary: Iniciar sesion
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/LoginRequest"}
+      responses:
+        "200":
+          description: Sesion creada
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LoginResponse"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/InvalidCredentials"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+        "500": {$ref: "#/components/responses/InternalServerError"}
+  /users:
+    servers: [{url: "{UserFunctionUrl}"}]
+    post:
+      summary: Crear usuario (solo admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CreateUserRequest"}
+      responses:
+        "201":
+          description: Usuario creado
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/User"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "500": {$ref: "#/components/responses/InternalServerError"}
+  /users/{userId}:
+    servers: [{url: "{UserFunctionUrl}"}]
+    parameters:
+      - {name: userId, in: path, required: true, schema: {type: string}}
+    get:
+      summary: Obtener usuario (admin o el propio usuario)
+      responses:
+        "200":
+          description: Usuario
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/User"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "500": {$ref: "#/components/responses/InternalServerError"}
+    put:
+      summary: Actualizar usuario (admin; el propio usuario solo puede cambiar su nombre)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/UpdateUserRequest"}
+      responses:
+        "200":
+          description: Usuario actualizado
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/User"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "500": {$ref: "#/components/responses/InternalServerError"}
+  /wind/reports:
+    servers: [{url: "{WindFunctionUrl}"}]
+    post:
+      summary: Enviar reporte de viento
+      description: La identidad del reportante sale del token, nunca del cuerpo ni de headers.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WindReportRequest"}
+      responses:
+        "200":
+          description: Reporte guardado
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WindReportResponse"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "500": {$ref: "#/components/responses/InternalServerError"}
+    get:
+      summary: Reportes de viento de brigadistas y datos de la API meteorologica dentro de un bbox
+      parameters:
+        - name: bbox
+          in: query
+          required: true
+          description: "west,south,east,north. El servidor acepta como maximo 100 celdas geohash de precision 4 (cada celda mide ~0.35 x 0.18 grados): un bbox de unos 2 x 2 grados (72 celdas) cabe; mas de ~3.5 x 1.8 grados se rechaza con 400."
+          schema: {type: string, example: "-58.5,-34.7,-58.3,-34.5"}
+        - name: hours
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 168, default: 6}
+      responses:
+        "200":
+          description: Reportes
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WindReportsQueryResponse"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "500": {$ref: "#/components/responses/InternalServerError"}
+  /weather/wind:
+    servers: [{url: "{WeatherFunctionUrl}"}]
+    get:
+      summary: Viento de OpenWeatherMap (con cache) para un bbox o un punto
+      description: |
+        Falla suave: sin clave de OpenWeatherMap o con error del proveedor responde 200 con `apiData: []`
+        (`count` 0). Los resultados vacios por falla no se guardan en cache. Cache de 5 min.
+        Si se recibe `bbox` junto con `latitude` y `longitude`, prevalece `bbox`.
+        El par de punto requiere ambos parametros.
+      parameters:
+        - name: bbox
+          in: query
+          description: "west,south,east,north. Si se envia junto con latitude y longitude, prevalece este parametro."
+          schema: {type: string}
+        - name: latitude
+          in: query
+          description: "Latitud del punto. Requiere longitude y no puede enviarse junto con bbox."
+          schema: {type: number, minimum: -90, maximum: 90}
+        - name: longitude
+          in: query
+          description: "Longitud del punto. Requiere latitude y no puede enviarse junto con bbox."
+          schema: {type: number, minimum: -180, maximum: 180}
+      responses:
+        "200":
+          description: Datos de viento
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [apiData, count, source]
+                properties:
+                  apiData:
+                    type: array
+                    items: {$ref: "#/components/schemas/WindApiPoint"}
+                  count: {type: integer}
+                  source: {type: string, example: OpenWeatherMap}
+                  cached: {type: boolean}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "500": {$ref: "#/components/responses/InternalServerError"}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer, bearerFormat: JWT}
+  responses:
+    BadRequest:
+      description: Entrada invalida
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Unauthorized:
+      description: Token ausente, invalido o vencido
+      headers:
+        WWW-Authenticate: {schema: {type: string, example: Bearer}}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    InvalidCredentials:
+      description: Usuario o contrasena incorrectos
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Forbidden:
+      description: Autenticado pero sin permiso
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    RateLimited:
+      description: Demasiados intentos
+      headers:
+        Retry-After: {schema: {type: integer}, description: Segundos hasta poder reintentar}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/RateLimitError"}
+    NotFound:
+      description: No existe
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Conflict:
+      description: El nombre de usuario ya existe
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    ServiceUnavailable:
+      description: El limitador de intentos no puede operar; no se autentica (error `service_unavailable`)
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    InternalServerError:
+      description: Error interno no recuperable
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+  schemas:
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          description: Codigo corto y estable, no texto para el usuario.
+          enum: [validation_error, invalid_json, unauthorized, invalid_credentials, forbidden, not_found, conflict, rate_limited, internal_error, service_unavailable]
+        message: {type: string, description: Texto legible para el desarrollador. Siempre presente.}
+        field: {type: string, description: Solo en errores de validacion (campo o parametro culpable).}
+    RateLimitError:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          required: [retry_after]
+          properties:
+            retry_after: {type: integer, minimum: 1, description: Segundos hasta poder reintentar (igual al header Retry-After)}
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: {type: string}
+        password: {type: string}
+    LoginResponse:
+      type: object
+      required: [token, expiresAt, userId, role]
+      properties:
+        token: {type: string}
+        expiresAt: {type: integer, description: Segundos Unix}
+        userId: {type: string}
+        role: {type: string, enum: [brigadista, admin]}
+    CreateUserRequest:
+      type: object
+      required: [username, password, role]
+      properties:
+        username: {type: string, minLength: 3, maxLength: 50, pattern: "^[A-Za-z0-9_]+$"}
+        password: {type: string, minLength: 8, description: Maximo 72 bytes UTF-8}
+        role: {type: string, enum: [brigadista, admin]}
+    UpdateUserRequest:
+      type: object
+      properties:
+        username: {type: string, minLength: 3, maxLength: 50, pattern: "^[A-Za-z0-9_]+$"}
+        role: {type: string, enum: [brigadista, admin], description: Solo admin}
+    User:
+      type: object
+      required: [userId, username, role]
+      properties:
+        userId: {type: string}
+        username: {type: string}
+        role: {type: string, enum: [brigadista, admin]}
+        createdAt: {type: integer}
+        updatedAt: {type: integer}
+    WindCalibration:
+      type: object
+      required: [referenceHeading, timestamp]
+      properties:
+        referenceHeading: {type: integer, minimum: 0, maximum: 360}
+        timestamp: {type: integer, description: Segundos Unix en que se calibro, not in the future}
+    WindReportRequest:
+      type: object
+      required: [latitude, longitude, direction, speed, timestamp, calibration, clientReportId]
+      properties:
+        latitude: {type: number, minimum: -90, maximum: 90}
+        longitude: {type: number, minimum: -180, maximum: 180}
+        direction:
+          type: integer
+          minimum: 0
+          maximum: 360
+          description: Grados 0-360 en sentido horario desde el norte verdadero (convencion meteorologica, DE DONDE sopla el viento). 360 se acepta por compatibilidad.
+        speed: {type: number, minimum: 0, maximum: 200}
+        timestamp: {type: integer, description: "Segundos Unix de la medicion. Se rechaza con 400 si esta en el futuro (margen 300 s), si es mas viejo que 7 dias o si parece milisegundos (> 1e11). El servidor calcula la expiracion (7 dias) desde la hora de recepcion."}
+        calibration: {$ref: "#/components/schemas/WindCalibration"}
+        clientReportId:
+          type: string
+          pattern: "^[A-Za-z0-9_-]{8,64}$"
+          description: Obligatorio. Id generado por el cliente; reenviar el mismo id no duplica el reporte ni cambia su contenido confirmado.
+    WindReportResponse:
+      type: object
+      required: [reportId, confirmationCode, receivedAt]
+      properties:
+        reportId: {type: string}
+        confirmationCode: {type: string, example: A1B2C3D4}
+        receivedAt: {type: integer, description: Segundos Unix}
+    WindUserReport:
+      type: object
+      required: [reportId, userId, reporter, latitude, longitude, direction, speed, timestamp]
+      properties:
+        reportId: {type: string}
+        userId: {type: string}
+        reporter: {type: string}
+        latitude: {type: number}
+        longitude: {type: number}
+        direction: {type: integer, description: Grados desde el norte verdadero, de donde sopla el viento (ver convenciones)}
+        speed: {type: number}
+        timestamp: {type: integer}
+    WindApiPoint:
+      type: object
+      required: [latitude, longitude, direction, speed, timestamp, source]
+      properties:
+        latitude: {type: number}
+        longitude: {type: number}
+        direction: {type: integer, description: Grados desde el norte verdadero, de donde sopla el viento (ver convenciones)}
+        speed: {type: number}
+        timestamp: {type: integer}
+        source: {type: string, example: OpenWeatherMap}
+    WindReportsQueryResponse:
+      type: object
+      required: [userReports, apiData, count, apiDataCount, timeRange]
+      properties:
+        userReports:
+          type: array
+          items: {$ref: "#/components/schemas/WindUserReport"}
+        apiData:
+          type: array
+          items: {$ref: "#/components/schemas/WindApiPoint"}
+        count: {type: integer}
+        apiDataCount: {type: integer}
+        timeRange:
+          type: object
+          properties:
+            from: {type: integer}
+            to: {type: integer}
+            hoursRequested: {type: integer}

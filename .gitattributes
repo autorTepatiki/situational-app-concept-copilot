@@ -1,0 +1,4 @@
+# Los scripts bash deben quedar con LF aunque se clonen en Windows (con CRLF bash falla).
+*.sh text eol=lf
+gradlew text eol=lf
+

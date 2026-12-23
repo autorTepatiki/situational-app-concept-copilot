@@ -1,0 +1,580 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: FireAware POC backend (Function URLs, DynamoDB, FIRMS, S3 and CloudFront)
+
+Parameters:
+  RegionCode:
+    Type: String
+    Default: ARG
+    AllowedPattern: "^[A-Z]{3}$"
+  BboxOverride:
+    Type: String
+    Default: ""
+    Description: Optional west,south,east,north override for FIRMS source area.
+  ScheduleMinutes:
+    Type: String
+    Default: "30"
+    AllowedValues: ["10", "15", "20", "30", "60"]
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Optional address for infrastructure alarms.
+  JwtParameter:
+    Type: String
+    Default: /fireaware/jwt-secret
+  FirmsParameter:
+    Type: String
+    Default: /fireaware/firms-map-key
+  OpenWeatherParameter:
+    Type: String
+    Default: /fireaware/openweather-api-key
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Mappings:
+  SchedulePeriods:
+    "10": {Period: 600}
+    "15": {Period: 900}
+    "20": {Period: 1200}
+    "30": {Period: 1800}
+    "60": {Period: 3600}
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [x86_64]
+    MemorySize: 256
+    Timeout: 30
+    Tracing: Active
+    Environment:
+      Variables:
+        USERS_TABLE: !Ref UsersTable
+        RATE_LIMIT_TABLE: !Ref RateLimitTable
+        WIND_TABLE: !Ref WindTable
+        WEATHER_CACHE_TABLE: !Ref WeatherCacheTable
+        JWT_SECRET_PARAMETER: !Ref JwtParameter
+        OPENWEATHER_PARAMETER: !Ref OpenWeatherParameter
+        FIRMS_PARAMETER: !Ref FirmsParameter
+        REGION_CODE: !Ref RegionCode
+        BBOX_OVERRIDE: !Ref BboxOverride
+    Layers:
+      - !Ref CommonLayer
+
+Resources:
+  CommonLayer:
+    Type: AWS::Serverless::LayerVersion
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      LayerName: fireaware-common
+      ContentUri: ../backend/layers/common/
+      CompatibleRuntimes: [python3.12]
+      RetentionPolicy: Retain
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: fireaware-users
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: username
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: username-index
+          KeySchema:
+            - AttributeName: username
+              KeyType: HASH
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [role, passwordHash]
+      SSESpecification:
+        SSEEnabled: true
+
+  WindTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: fireaware-wind-reports
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: reportId
+          AttributeType: S
+        - AttributeName: geohash
+          AttributeType: S
+        - AttributeName: timestampKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: reportId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: geohash-index
+          KeySchema:
+            - AttributeName: geohash
+              KeyType: HASH
+            - AttributeName: timestampKey
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [userId, reporter, latitude, longitude, direction, speed, timestamp]
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  RateLimitTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: fireaware-rate-limit
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: key
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  WeatherCacheTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: fireaware-weather-cache
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: cacheKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: cacheKey
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  AuthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/auth/
+      Handler: handler.handler
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins: ["*"]
+          AllowMethods: [POST]
+          AllowHeaders: [authorization, content-type]
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:Query]
+              Resource: !Sub "${UsersTable.Arn}/index/username-index"
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt RateLimitTable.Arn
+            - Effect: Allow
+              Action: [ssm:GetParameter]
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${JwtParameter}"
+
+  UserFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/users/
+      Handler: handler.handler
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins: ["*"]
+          AllowMethods: [GET, POST, PUT]
+          AllowHeaders: [authorization, content-type]
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:TransactWriteItems]
+              Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:Query]
+              Resource: [!GetAtt UsersTable.Arn, !Sub "${UsersTable.Arn}/index/username-index"]
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:PutItem]
+              Resource: !GetAtt RateLimitTable.Arn
+            - Effect: Allow
+              Action: [ssm:GetParameter]
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${JwtParameter}"
+
+  WindFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/wind/
+      Handler: handler.handler
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins: ["*"]
+          AllowMethods: [GET, POST]
+          AllowHeaders: [authorization, content-type]
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:Query]
+              Resource: [!GetAtt WindTable.Arn, !Sub "${WindTable.Arn}/index/geohash-index"]
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:PutItem]
+              Resource: !GetAtt RateLimitTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem]
+              Resource: !GetAtt WeatherCacheTable.Arn
+            - Effect: Allow
+              Action: [ssm:GetParameter]
+              Resource:
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${JwtParameter}"
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${OpenWeatherParameter}"
+
+  WeatherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/weather/
+      Handler: handler.handler
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins: ["*"]
+          AllowMethods: [GET]
+          AllowHeaders: [authorization, content-type]
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !GetAtt UsersTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:PutItem]
+              Resource: !GetAtt RateLimitTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem]
+              Resource: !GetAtt WeatherCacheTable.Arn
+            - Effect: Allow
+              Action: [ssm:GetParameter]
+              Resource:
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${JwtParameter}"
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${OpenWeatherParameter}"
+
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldObjectVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+
+  CloudFrontOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-fires-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FiresDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: FireAware FIRMS GeoJSON
+        DefaultRootObject: index.html
+        HttpVersion: http2
+        Origins:
+          - Id: FiresS3Origin
+            DomainName: !GetAtt DataBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt CloudFrontOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+        DefaultCacheBehavior:
+          TargetOriginId: FiresS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          ForwardedValues:
+            QueryString: false
+            Cookies:
+              Forward: none
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+          MinimumProtocolVersion: TLSv1.2_2021
+        PriceClass: PriceClass_100
+
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${DataBucket.Arn}/fires/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${FiresDistribution}"
+
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/ingest/
+      Handler: handler.handler
+      Timeout: 60
+      MemorySize: 512
+      Environment:
+        Variables:
+          DATA_BUCKET: !Ref DataBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [s3:PutObject]
+              Resource: !Sub "${DataBucket.Arn}/fires/*"
+            - Effect: Allow
+              Action: [ssm:GetParameter]
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${FirmsParameter}"
+      Events:
+        Schedule:
+          Type: Schedule
+          Properties:
+            Schedule: !Sub "rate(${ScheduleMinutes} minutes)"
+            Enabled: true
+
+  AlarmsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-alarms"
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+      TopicArn: !Ref AlarmsTopic
+
+  AuthErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Auth Lambda error rate exceeds 5 percent.
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 5
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmsTopic]
+      Metrics:
+        - Id: errors
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions: [{Name: FunctionName, Value: !Ref AuthFunction}]
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: invocations
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Invocations
+              Dimensions: [{Name: FunctionName, Value: !Ref AuthFunction}]
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: http_errors
+          MetricStat:
+            Metric:
+              Namespace: FireAware/API
+              MetricName: Http5xx
+              Dimensions: [{Name: FunctionName, Value: !Ref AuthFunction}]
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: error_rate
+          Expression: "100*(errors+http_errors)/invocations"
+          Label: Error percentage
+          ReturnData: true
+  UserErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Users Lambda error rate exceeds 5 percent.
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 5
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmsTopic]
+      Metrics:
+        - Id: errors
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions: [{Name: FunctionName, Value: !Ref UserFunction}]
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: invocations
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Invocations
+              Dimensions: [{Name: FunctionName, Value: !Ref UserFunction}]
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: http_errors
+          MetricStat:
+            Metric:
+              Namespace: FireAware/API
+              MetricName: Http5xx
+              Dimensions: [{Name: FunctionName, Value: !Ref UserFunction}]
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: error_rate
+          Expression: "100*(errors+http_errors)/invocations"
+          ReturnData: true
+  WindErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Wind Lambda error rate exceeds 5 percent.
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 5
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmsTopic]
+      Metrics:
+        - Id: errors
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions: [{Name: FunctionName, Value: !Ref WindFunction}]
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: invocations
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Invocations
+              Dimensions: [{Name: FunctionName, Value: !Ref WindFunction}]
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: http_errors
+          MetricStat:
+            Metric:
+              Namespace: FireAware/API
+              MetricName: Http5xx
+              Dimensions: [{Name: FunctionName, Value: !Ref WindFunction}]
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: error_rate
+          Expression: "100*(errors+http_errors)/invocations"
+          ReturnData: true
+  WeatherErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Weather Lambda error rate exceeds 5 percent.
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 5
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmsTopic]
+      Metrics:
+        - Id: errors
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions: [{Name: FunctionName, Value: !Ref WeatherFunction}]
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: invocations
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Invocations
+              Dimensions: [{Name: FunctionName, Value: !Ref WeatherFunction}]
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: http_errors
+          MetricStat:
+            Metric:
+              Namespace: FireAware/API
+              MetricName: Http5xx
+              Dimensions: [{Name: FunctionName, Value: !Ref WeatherFunction}]
+            Period: 300
+            Stat: Sum
+          ReturnData: false
+        - Id: error_rate
+          Expression: "100*(errors+http_errors)/invocations"
+          ReturnData: true
+  IngestNoDataAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: FIRMS ingestion produced no features in three consecutive runs.
+      Namespace: FireAware/IngestFeatures
+      MetricName: Features
+      Dimensions:
+        - Name: Region
+          Value: !Ref RegionCode
+      Statistic: Minimum
+      Period: !FindInMap [SchedulePeriods, !Ref ScheduleMinutes, Period]
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmsTopic]
+
+Outputs:
+  AuthFunctionUrl:
+    Value: !GetAtt AuthFunctionUrl.FunctionUrl
+  UserFunctionUrl:
+    Value: !GetAtt UserFunctionUrl.FunctionUrl
+  WindFunctionUrl:
+    Value: !GetAtt WindFunctionUrl.FunctionUrl
+  WeatherFunctionUrl:
+    Value: !GetAtt WeatherFunctionUrl.FunctionUrl
+  FirmsCloudFrontUrl:
+    Value: !Sub "https://${FiresDistribution.DomainName}"
+  DataBucketName:
+    Value: !Ref DataBucket
+  UsersTableName:
+    Value: !Ref UsersTable
+  AlarmsTopicArn:
+    Value: !Ref AlarmsTopic

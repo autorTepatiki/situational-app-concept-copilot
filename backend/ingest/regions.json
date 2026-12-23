@@ -1,0 +1,6 @@
+{
+  "ARG": {
+    "bbox": [-73.6, -55.1, -53.6, -21.8],
+    "sources": ["VIIRS_SNPP_NRT", "VIIRS_NOAA20_NRT"]
+  }
+}
