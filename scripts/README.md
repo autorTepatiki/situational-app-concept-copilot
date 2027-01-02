@@ -42,3 +42,26 @@ La consulta de viento meteorológico es opcional: puede configurar `OPENWEATHER_
 antes de iniciar el script. Sin esa clave, la API local sigue funcionando, pero devuelve la capa
 meteorológica vacía. La carga FIRMS y los mapas siguen dependiendo de los servicios externos
 configurados por la aplicación.
+
+## Desarrollo local en Linux
+
+Desde Bash, inicie el backend con `./run.sh` dentro de `backend`. El lanzador ofrece las mismas
+opciones que `run.ps1` mediante flags, por ejemplo `./run.sh --bind-address 127.0.0.1 --port 8000`.
+Requiere Python 3 con las dependencias del backend y Java 17 o posterior. Descarga DynamoDB Local
+desde AWS en la primera ejecución, comprueba el SHA-256 publicado por AWS y guarda los binarios y
+datos bajo `$XDG_DATA_HOME/FireAware` o, si no está definido, `~/.local/share/FireAware`.
+`Ctrl+C` detiene el DynamoDB Local iniciado por el script y conserva su base local.
+
+Si DynamoDB Local ya se está ejecutando, inicialice las tablas y cree el administrador local con
+`./initialize-local.sh` desde `backend`; puede cambiar el endpoint con
+`--dynamodb-endpoint http://127.0.0.1:8001`. Para esta modalidad, el endpoint debe ser HTTP de
+loopback. El inicializador no crea usuarios en AWS.
+
+## ADB reverse
+
+Con ADB en el `PATH` y un dispositivo conectado por USB con depuración autorizada, configure el
+acceso del dispositivo al backend local y a Metro desde la raíz del repositorio con
+`./scripts/setup-adb-reverse.sh`. El script configura `tcp:8000` y `tcp:8081` y muestra la lista
+resultante. Para quitar los mapeos y borrar el proxy HTTP global del dispositivo, ejecute
+`./scripts/limpiar-adb-reverse.sh`; este limpiador requiere un dispositivo conectado y elimina todos
+los mapeos reverse, no solo esos dos puertos.
